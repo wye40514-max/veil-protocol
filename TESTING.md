@@ -1,75 +1,57 @@
-# VEIL/1 实测记录
+# VEIL 实测记录
 
-环境：本机沙盒（Python 3.12.3，OpenSSL 3.0.13，curl 8.5.0），2026-12-22。
-拓扑：`curl → SOCKS5 127.0.0.1:11080 (client.py) → TLS 127.0.0.1:18443 (server.py, SNI=www.microsoft.com) → 目标`
+环境：本机沙盒（Python 3.12.3，共享 1.5 CPU），2026-12-22。
+拓扑：`curl → SOCKS5 127.0.0.1:11080 (client.py) → TLS 127.0.0.1:18443 (server.py, SNI=www.microsoft.com) → 本地目标`
+注意：沙盒有 `no_proxy` 与出网代理环境变量，测试均 `unset no_proxy NO_PROXY` 后进行，并以服务端日志确认流量走了 VEIL。
 
-注意：沙盒有 `no_proxy=127.0.0.1` 环境变量，curl 会对回环目标绕过 SOCKS 直连——首轮测试因此出现过"假阳性"。下面所有结果均在 `unset no_proxy NO_PROXY` 后重测，并以服务端日志的 `auth ok` 为准确认流量确实走了 VEIL。
+## VEIL/2 功能测试（全部通过）
 
-## 通过项
+服务端用 JSON 配置启动（双用户 alice/bob、自定义 padding scheme `stop=4,0=30-30,1=100-400,2=400-500,3=500-1000`、bob 限速 512KB/s），客户端用 JSON 配置启动：
 
-### 1. 本地 HTTP 经 SOCKS5（必测项）
-```
-$ curl -s --socks5-hostname 127.0.0.1:11080 http://127.0.0.1:18080/hello.txt
-hello-veil
-```
-服务端日志：`auth ok session=e4f1f6cea1cba586 resumed=False`
+1. **本地 HTTP**：`curl --socks5-hostname 127.0.0.1:11080 http://127.0.0.1:18080/hello.txt` → `hello-veil`；服务端日志 `auth ok user=alice ... vision=True`，客户端日志确认收到服务端下发的 scheme。
+2. **HTTPS 目标（TLS-in-TLS + Vision 直通）**：本地 TLS 站点经 VEIL 访问成功；客户端日志 `stream 3: inner TLS detected -> vision direct mode`。
+3. **并发复用**：10 并发 curl 共用一条连接，全部返回。
+4. **大文件校验**：5MB 随机文件经 VEIL 下载，SHA-256 与源一致。
+5. **错误 SNI 回落**：SNI=example.org 直连 VEIL 端口，拿到 fallback 站点真实内容；日志 `SNI='example.org' != camouflage -> fallback splice`。
+6. **会话恢复**：客户端重启带 resume token 重连，`resumed=True` 且 session_id 不变。
+7. **错误 UUID**：curl exit 97，服务端 `auth failed -> decoy HTTP`。
+8. **多用户限速**：bob 下载 5MB 实测 581,506 B/s、9.0s（配置 512KB/s，令牌桶突发 1 秒量，符合预期）；alice 不限速。
 
-### 2. HTTPS 目标（TLS-in-TLS）
-本地 TLS 站点（18444，自签名证书含 IP SAN）经 VEIL 访问：
-```
-$ curl -s --cacert cert.pem --socks5-hostname 127.0.0.1:11080 https://127.0.0.1:18444/hello.txt
-hello-veil
-```
+## VEIL/2 健壮性测试（原始帧注入，全部通过）
 
-### 3. 多路复用并发
-10 个 curl 并发经同一 SOCKS 入口（共用一条 VEIL 连接）：
-```
-$ time (for i in $(seq 1 10); do curl -s --socks5-hostname 127.0.0.1:11080 http://127.0.0.1:18080/hello.txt & done; wait) | sort | uniq -c
-     10 hello-veil        # real 0.101s
-```
+- 未知帧 type `0x7F`：服务端断连，日志 `session cli-0 ended: unknown frame type: 0x7f`。
+- 超大 length（50MB）：服务端断连，日志 `frame too large: 52428800`。
+- PING → 收到 PONG（`0x0A`）。
+- **半关闭**：SOCKS5 客户端发完 HTTP 请求后 `shutdown(SHUT_WR)`，仍完整收到响应（含 `hello-veil`）——/1 的 CLOSE 销毁语义下此场景会被截断。
+- **保活**：服务端 `--idle-timeout 4`、客户端 `--ping-interval 2`，静置 6s 后请求仍正常（PING 保活生效）；无保活的原始连接空闲会被服务端清理。
+- 单元检查：padding scheme 按包序号补长（第 0–3 包分别补到 30/320/430/672B，第 4 包起不补）、Vision 豁免填充、内层 TLS 嗅探正/负例、IPv6 地址编解码、截断地址抛错。
 
-### 4. 大文件 + 流控
-5MB 随机文件经 VEIL 下载，SHA-256 与源文件一致：
-```
-98027b606ce3cb65b3a050101ab07b3fba2bde6b6776afabaef6edefa0083bb8  big.bin
-98027b606ce3cb65b3a050101ab07b3fba2bde6b6776afabaef6edefa0083bb8  big.dl2
-```
+## 性能对比（VEIL/1 基线 vs VEIL/2）
 
-### 5. 错误 UUID 被拒 + 诱饵回落
-错误 UUID 客户端请求失败（curl exit 97），服务端日志：
-```
-auth failed -> decoy HTTP
-```
-即服务端返回仿 nginx 的诱饵 HTTP 响应而非协议错误，客户端把诱饵当帧解析自然失败。
+测法：本地 HTTP 服务 300MB 随机文件，curl 经 SOCKS5 下载，`--padding 0` 隔离变量，v1/v2 交替各跑 6 次取中位数；v1 代码取自 GitHub 仓库 main（优化前版本）。直连约 860–1040 MB/s。
 
-### 6. 错误 SNI 回落 splice
-直接连 VEIL 端口但 SNI=example.org（fallback 配置为本地 TLS 站点 127.0.0.1:18444）：
-```
-$ curl -sk --noproxy '*' --resolve example.org:18443:127.0.0.1 https://example.org:18443/hello.txt
-hello-veil
-```
-服务端日志：`SNI='example.org' != camouflage -> fallback splice`
-探测者拿到的是 fallback 站点的真实 TLS 与内容，全程不接触 VEIL 帧协议。
+| | 中位数 | 范围 |
+|---|---|---|
+| VEIL/1 | ~131 MB/s | 83–139 MB/s |
+| VEIL/2 | ~123 MB/s | 96–143 MB/s |
 
-### 7. 会话恢复
-客户端重启后带 `--resume-file` 里保存的 token 重连：
-```
-auth ok session=e4f1f6cea1cba586 resumed=True
-```
-session_id 与重启前一致，请求正常。
+**结论如实说：大文件吞吐基本持平**，差异在噪声内（共享 CPU、4 个进程抢 1.5 核）。瓶颈是 Python 的 TLS 加解密与内存拷贝，帧层批量化/零拷贝/写合并省下的开销被淹没。窗口 256K→2MB、分片 16K→64K 的收益在高 BDP 真实链路，本机回环（BDP≈0）测不出来。
+
+小请求（默认填充）：50 次顺序请求 v1 0.965s → v2 0.858s；100 并发 v1 2.475s → v2 2.385s。小幅改善，同样受 curl 进程开销主导。
 
 ## 未能完整验证项
 
-### 8. 外网站点（example.com）
-**未通，且原因不在协议**：沙盒出网必须走 HTTP 代理（`https_proxy` 环境变量），Python 直连外网 TCP 被拦截返回明文（`SSL: WRONG_VERSION_NUMBER`，裸 Python 直连 example.com:443 同样失败）。VEIL 服务端在真实 VPS 上直连目标不存在此问题；本地 HTTPS 目标（第 2 项）已证明 TLS-in-TLS 中继路径本身是通的。
+- **外网站点**：沙盒出网必须走 HTTP 代理，Python 直连外网被拦截（与 /1 时相同），非协议问题；本地 HTTPS 目标已证明 TLS-in-TLS 路径通。
+- **UDP 数据报往返**：SOCKS5 UDP ASSOCIATE 协商成功（拿到 relay 端口，服务端 UDP OPEN_OK，说明 v4/v6 endpoint 至少一个创建成功），但沙盒禁止一切 UDP `sendto`（回环也 `EPERM`），数据报往返与 IPv6 出口只能代码级验证，需在普通 Linux 环境复测。
 
-### 9. UDP 中继
-SOCKS5 UDP ASSOCIATE 协商成功（拿到 relay 端口），但沙盒禁止一切 UDP `sendto`（连回环 UDP echo 都报 `PermissionError: [Errno 1] Operation not permitted`），数据报往返无法在本环境验证。UDP 帧路径（OPEN net=UDP、UDP_DATA 双向、地址编码）已实现，需在普通 Linux 环境复测。首测还发现并修复了一个真 bug：服务端 `create_datagram_endpoint(family=0)` 无 local_addr 时报 `unexpected address family`，已改为绑定 `0.0.0.0:0`（因此 UDP 出口目前仅 IPv4）。
+## VEIL/1 历史记录（2026-12-22 上午）
+
+/1 首测通过项：本地 HTTP/HTTPS、10 并发复用、5MB 校验一致、错 UUID 诱饵回落、错 SNI splice、会话恢复。发现并修复服务端 UDP endpoint 绑定 bug（当时 UDP 出口仅 IPv4，/2 已补 IPv6）。外网与 UDP 未验证原因同上。
 
 ## 复现命令
 
 ```bash
-mkdir /tmp/veil-test && cd /tmp/veil-test
+mkdir veil-test && cd veil-test
 openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30 -nodes \
   -subj "/CN=www.microsoft.com" -addext "subjectAltName=DNS:www.microsoft.com,IP:127.0.0.1"
 UUID=$(python3 -c "import uuid; print(uuid.uuid4())")
