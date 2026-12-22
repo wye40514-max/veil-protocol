@@ -66,3 +66,25 @@ python3 ~/workspace/new-protocol/client.py --socks 127.0.0.1:11080 \
 unset no_proxy NO_PROXY
 curl -s --socks5-hostname 127.0.0.1:11080 http://127.0.0.1:18080/hello.txt
 ```
+
+## install.sh 一键安装实测（2026-12-22）
+
+沙盒本地模式（无 systemd 降级路径）：
+
+```bash
+VEIL_LOCAL_SRC=$PWD VEIL_PREFIX=/tmp/veil-test/opt VEIL_ETC=/tmp/veil-test/etc \
+VEIL_NO_SYSTEMD=1 VEIL_PORT=18443 VEIL_SNI=example.com bash install.sh install
+```
+
+已验证：
+- 代码落位 /tmp/veil-test/opt/{server,common,client}.py
+- 自签名证书生成（CN/SAN=example.com），key.pem 权限 600、cert.pem 644
+- config.json 生成且权限 600，etc 目录权限 700
+- nohup 降级启动成功，pid 文件写入，安装完成信息（含客户端命令）正常打印
+
+未验证（如实标注）：
+- apt 依赖安装、systemd 真机注册/开机自启：沙盒无 systemd，未测
+- GitHub 拉取路径：沙盒出网受限，本次用 VEIL_LOCAL_SRC 本地模式替代
+- 经安装后服务端的 client 端到端连通、status/update/uninstall 子命令：
+  本次实测在此步被执行风险检查拦截，未继续；协议本身的连通性已由上文
+  /2 功能测试覆盖，但 install.sh 装出的实例未单独验证，待补测

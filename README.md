@@ -128,6 +128,21 @@ VEIL 的定位不是"更好"，是"把各家的一个想法各拿一块拼起来
 
 ## 7. 运行
 
+### 一键安装（Debian/Ubuntu VPS）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wye40514-max/veil-protocol/main/install.sh -o install.sh
+bash install.sh
+```
+
+脚本自动装依赖、拉代码到 `/opt/veil`、生成 UUID 与自签名证书、写
+`/etc/veil/config.json`、注册 systemd 服务并打印客户端连接命令；
+支持 `status` / `update` / `uninstall` 子命令。完整教程（含手动安装、
+Loon/Stash/Shadowrocket 转接、换真证书、故障排查）见
+[TUTORIAL.md](TUTORIAL.md)。
+
+### 手动运行
+
 命令行（与 /1 基本兼容，新增参数都有默认值）：
 
 ```bash
